@@ -319,6 +319,51 @@ def joint_jerk(keypoints, fps, track_ids=None):
             "n_samples": int(allv.size), "n_tracks": len(per_track), "per_track": per_track}
 
 
+def fp_guard(frames, tracks, keypoints, length, width, margin, min_track, dup_dist):
+    """Prediction-only false-positive counts (no ground truth):
+
+      median_on_court   median over frames of tracks at least *margin* m inside the lines
+      duplicate_frames  frames where two tracks' shoulders and hips are on average
+                        closer than *dup_dist* m (duplicate_pair_frames counts each such pair)
+      short_tracks      tracks observed for fewer than *min_track* frames whose median
+                        position is at least *margin* m inside the lines
+    """
+    half_l, half_w = length / 2, width / 2
+    idx = {f: i for i, f in enumerate(frames)}
+    count = np.zeros(len(frames), int)
+    for fr, pos in tracks.values():
+        ok = (np.abs(pos[:, 0]) <= half_l - margin) & (np.abs(pos[:, 1]) <= half_w - margin)
+        np.add.at(count, [idx[f] for f in fr[ok]], 1)
+    torso = [5, 6, 11, 12]                       # shoulders and hips (COCO-WholeBody order)
+    per_file = defaultdict(list)
+    for fi_arr, kp in keypoints.values():
+        if kp.shape[1] <= max(torso):
+            continue
+        for fi, k in zip(fi_arr.tolist(), kp[:, torso]):
+            per_file[fi].append(k)
+    dup_frames = dup_pairs = 0
+    for rows in per_file.values():
+        if len(rows) < 2:
+            continue
+        k = np.stack(rows)                        # (n, 4, 4)
+        ok = (k[..., 3] > 0) & np.isfinite(k[..., :3]).all(-1)
+        d = np.linalg.norm(k[:, None, :, :3] - k[None, :, :, :3], axis=-1)   # (n, n, 4)
+        both = ok[:, None] & ok[None]
+        n = both.sum(-1)
+        with np.errstate(all="ignore"):
+            mean = np.where(n >= 2, np.where(both, d, 0).sum(-1) / np.maximum(n, 1), np.inf)
+        close = np.triu(mean < dup_dist, 1)
+        if close.any():
+            dup_frames += 1
+            dup_pairs += int(close.sum())
+    short = sum(1 for fr, pos in tracks.values()
+                if len(fr) < min_track and inside(np.median(pos, axis=0), half_l, half_w, -margin))
+    return {"median_on_court_tracks_per_frame": float(np.median(count)),
+            "mean_on_court_tracks_per_frame": float(count.mean()),
+            "duplicate_frames": dup_frames, "duplicate_pair_frames": dup_pairs,
+            "duplicate_dist_m": dup_dist, "short_on_court_tracks": short}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("preds", help="preds dir (holding keypoints3d/) or an eval30 slice name")
@@ -333,6 +378,8 @@ def main() -> None:
     ap.add_argument("--court", choices=sorted(COURTS), default="nba")
     ap.add_argument("--world-frame", choices=["corner_yup", "center_zup"], help="override preds/world_frame.json")
     ap.add_argument("--no-trailing", action="store_true", help="only count gaps where the same id comes back")
+    ap.add_argument("--dup-dist", type=float, default=0.15,
+                    help="two tracks whose shoulders and hips are on average closer than this (m) are a duplicate")
     ap.add_argument("--json", help="write the full result here")
     a = ap.parse_args()
 
@@ -350,15 +397,20 @@ def main() -> None:
                 if inside(np.median(pos, axis=0), length / 2, width / 2, -a.court_margin)]
     jerk = joint_jerk(keypoints, fps, on_court)
     jerk_all = joint_jerk(keypoints, fps)
+    guard = fp_guard(frames, tracks, keypoints, length, width, a.court_margin, min_track, a.dup_dist)
     missing_files = (frames[-1] - frames[0] + 1) - len(frames)
     print(f"preds        : {preds}")
     print(f"world frame  : {frame}   court: {a.court} {length} x {width} m, counted from {a.court_margin:g} m inside the lines")
     print(f"frames       : {frames[0]}..{frames[-1]} ({len(frames)} files, {missing_files} missing) at {fps:g} fps")
     print(f"thresholds   : track >= {a.min_track_seconds:g} s ({min_track:g} frames), dropout > {a.min_gap_seconds:g} s ({min_gap:g} frames)")
     print(f"tracks       : {stats['tracks']} total, {stats['long']} at least {a.min_track_seconds:g} s long")
+    gaps = [r for r in drops if r["kind"] == "gap"]
+    gap_frames = sum(r["missing_frames"] for r in gaps)
     print(f"on-court deaths: {len(drops)}  ("
-          f"{sum(r['kind'] == 'gap' for r in drops)} gap, {sum(r['kind'] == 'ended' for r in drops)} ended; "
+          f"{len(gaps)} gap, {len(drops) - len(gaps)} ended; "
           f"{len({r['track_id'] for r in drops})} tracks; {sum(r['missing_frames'] for r in drops)} frames missing)")
+    print(f"same-id gaps   : {len(gaps)} gaps, {gap_frames} frames in gaps "
+          f"({gap_frames / fps:.2f} s; longest {max((r['missing_frames'] for r in gaps), default=0)})")
     if drops:
         print(f"\n{'track_id':>11} {'kind':>5} {'last_seen':>9} {'reappears':>9} {'missing':>7} {'sec':>6} "
               f"{'trk_len':>7} {'last x,y (centred m)':>21} {'to_lines':>8}")
@@ -378,11 +430,17 @@ def main() -> None:
     print(f"\njoint jerk   : joint_jerk_body_p95_30hz = {jerk['p95']:.1f} m/s^3 (mean {jerk['mean']:.1f}) "
           f"over {jerk['n_tracks']} tracks >= {a.court_margin:g} m inside the lines, {jerk['n_samples']} samples")
     print(f"               all {jerk_all['n_tracks']} tracks: p95 {jerk_all['p95']:.1f} m/s^3 (mean {jerk_all['mean']:.1f})")
+    print(f"fp guard     : median {guard['median_on_court_tracks_per_frame']:g} on-court tracks per frame "
+          f"(mean {guard['mean_on_court_tracks_per_frame']:.2f}); {guard['duplicate_frames']} frames with two tracks "
+          f"within {a.dup_dist:g} m; {guard['short_on_court_tracks']} on-court tracks shorter than {a.min_track_seconds:g} s")
     if a.json:
         with open(a.json, "w") as f:
             json.dump({"preds": preds, "params": vars(a), "fps": fps, "stats": stats,
-                       "n_on_court_deaths": len(drops), "deaths": drops,
+                       "n_on_court_deaths": len(drops),
+                       "n_same_id_gaps": len(gaps), "same_id_gap_frames": gap_frames,
+                       "deaths": drops,
                        "n_on_court_births": len(births), "births": births,
+                       "fp_guard": guard,
                        "joint_jerk_body_30hz(m/s^3)": {"on_court_tracks": jerk, "all_tracks": jerk_all}}, f, indent=1)
         print(f"\nwrote {a.json}")
 
